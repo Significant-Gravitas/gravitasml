@@ -1,4 +1,3 @@
-import re
 from typing import Any, Type, Union
 from gravitasml.token import Token, tokenize
 from pydantic import BaseModel, ValidationError
@@ -41,26 +40,7 @@ class Node:
         child.parent = self
 
     def to_dict(self):
-        if self.children:
-            # If theres only one kid, treat it as an entry in the dict
-            if len(self.children) == 1:
-                return {self.tag: self.children[0].to_dict()}
-            # if theres multiple kids, get the keys (tags)
-            keys = [child.tag for child in self.children]
-
-            # check if the kids are unique values if they can be collapsed or not; all unique means yes
-            if len(set(keys)) == len(keys):
-                # No duplicate keys
-                result = {}
-                for child in self.children:
-                    result.update(child.to_dict())
-                return {self.tag: result}
-
-            else:
-                # Duplicate keys found
-                return {self.tag: [child.to_dict() for child in self.children]}
-        else:
-            return {self.tag: self.value}
+        return _tree_to_dict(self)
 
 
 class List:
@@ -102,20 +82,56 @@ class List:
         Returns:
         - dict or list: A dictionary or list representation of the list and its children.
         """
-        if len(self.children) == 1:
-            return self.children[0].to_dict()
+        return _tree_to_dict(self)
 
-        keys = [child.tag for child in self.children]
-        if len(set(keys)) == len(keys):
-            # No duplicate keys
-            result = {}
-            for child in self.children:
-                result.update(child.to_dict())
-            return result
 
+def _combine_children(children: list, converted: dict) -> dict | list:
+    """
+    Combines already converted children: a single child is used as is, children
+    with unique tags are merged into one dict, and repeated tags give a list.
+    """
+    # If theres only one kid, treat it as an entry in the dict
+    if len(children) == 1:
+        return converted.pop(children[0])
+
+    # check if the kids are unique values if they can be collapsed or not; all unique means yes
+    keys = [child.tag for child in children]
+    if len(set(keys)) == len(keys):
+        # No duplicate keys
+        result = {}
+        for child in children:
+            result.update(converted.pop(child))
+        return result
+
+    # Duplicate keys found
+    return [converted.pop(child) for child in children]
+
+
+def _tree_to_dict(root: Union[Node, List]) -> dict | list:
+    """
+    Converts a node or list and everything below it into dicts and lists.
+
+    Works bottom-up with an explicit stack instead of recursion, so deeply
+    nested markup can't exceed Python's recursion limit.
+    """
+    # Every node is listed before its descendants...
+    nodes = []
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        nodes.append(node)
+        stack.extend(node.children)
+
+    # ...so going backwards converts each node after all of its children
+    converted = {}
+    for node in reversed(nodes):
+        if isinstance(node, List):
+            converted[node] = _combine_children(node.children, converted)
+        elif node.children:
+            converted[node] = {node.tag: _combine_children(node.children, converted)}
         else:
-            # Duplicate keys found
-            return [child.to_dict() for child in self.children]
+            converted[node] = {node.tag: node.value}
+    return converted.pop(root)
 
 
 class Parser:
@@ -159,6 +175,11 @@ class Parser:
         Returns:
             dict[str, Any] | list: The parsed data.
         """
+        # A node's text can arrive in many fragments (split by comments, child
+        # tags and so on). Collect them and join each node's text once, since
+        # adding to a string one fragment at a time takes quadratic time.
+        text_fragments: dict[Node, list[str]] = {}
+
         i = 0
         while i < len(self.tokens):
             t = self.tokens[i]
@@ -167,7 +188,7 @@ class Parser:
                 if isinstance(self.current, List):
                     self.current.add_text(t)
                 elif isinstance(self.current, Node):
-                    self.current.value += t.value  # type: Node
+                    text_fragments.setdefault(self.current, []).append(t.value)
 
             elif t.type == "TAG_OPEN":
                 # Check if this tag has a no_parse filter
@@ -196,6 +217,8 @@ class Parser:
 
         if self.stack:
             raise SyntaxError("Unclosed tag")
+        for node, fragments in text_fragments.items():
+            node.value += "".join(fragments)
         return self.root.to_dict()
 
     def _handle_no_parse_tag(self, start_index: int) -> int:
@@ -257,12 +280,12 @@ class Parser:
         open_token = self.tokens[open_index]
         close_token = self.tokens[close_index]
 
-        # Find the end of the opening tag in original markup
+        # Find the end of the opening tag in original markup (searching in place,
+        # since copying the rest of the markup for every tag is quadratic)
         start_search = open_token.column
-        remaining_markup = self.original_markup[start_search:]
-        match = re.search(r">", remaining_markup)
-        if match:
-            content_start = start_search + match.end()
+        tag_end = self.original_markup.find(">", start_search)
+        if tag_end != -1:
+            content_start = tag_end + 1
         else:
             content_start = start_search
 
