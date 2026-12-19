@@ -18,8 +18,10 @@ classifiers = [
 
 [tool.poetry.dependencies]
 python = ">=3.10,<4.0"
-pytest = "^8.2.1"
 pydantic = "^2.9.2"
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.2.1"
 black = "^24.10.0"
 
 
